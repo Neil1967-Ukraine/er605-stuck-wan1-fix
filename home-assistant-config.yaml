@@ -1,0 +1,145 @@
+# ============================================================================
+# ER605 "stuck WAN1" automatic fix for Home Assistant
+# Needs: /config/er605_wan1.py (see the script), and in secrets.yaml:
+#     er605_password: "your router admin password"
+# Replace notify.mobile_app_YOUR_PHONE with your own phone's notify service,
+# and sensor.myip with whatever sensor shows your PUBLIC IP address.
+# Adjust "203.0.113." (an example) to the start of your main provider's public address range
+# (or change the test in "Check on main line" below to suit your provider).
+# ============================================================================
+
+# ---------- PART 1: add to configuration.yaml, then restart / reload ----------
+shell_command:
+  er605_status: "python3 /config/er605_wan1.py status"
+  # HA kills a shell command after 60 s, so the script waits at most 35 s for WAN1 to come back.
+  er605_reconnect: "python3 /config/er605_wan1.py reconnect --wait 35"
+
+rest_command:
+  ip_lookup:
+    url: "https://ifconfig.co/json"
+    method: get
+    timeout: 15
+
+# ---------- PART 2: Script. Name it "Check on main line" (entity script.check_on_main_line) ----------
+# Returns a result, changes nothing.
+alias: Check on main line
+mode: parallel
+sequence:
+  - action: rest_command.ip_lookup
+    response_variable: r
+    continue_on_error: true
+  - variables:
+      j: "{{ r.content if (r is defined and r.content is mapping) else {} }}"
+      ip: "{{ j.ip | default('') }}"
+      host: "{{ (j.hostname | default('')) | lower }}"
+      owner: "{{ (j.asn_org | default('')) | upper }}"
+      result:
+        known: "{{ ip != '' }}"
+        # "On the main line" if the address starts with your main provider's range, OR the
+        # host name contains the provider's name, OR the owner is the provider's company.
+        # If the lookup fails we say "not on the main line" on purpose: an unneeded 15 second
+        # blip costs far less than a missed stuck line.
+        on_main: >-
+          {{ ip.startswith('203.0.113.') or 'yourprovider.net' in host
+             or 'YOUR PROVIDER COMPANY NAME' in owner }}
+        owner: "{{ owner }}"
+  - stop: "checked"
+    response_variable: result
+
+# ---------- PART 3: Automation "Fix stuck WAN1 (automatic)" ----------
+alias: Fix stuck WAN1 (automatic)
+description: >-
+  After 10 minutes not on the main line: up to 4 reconnects of ER605 WAN1 (each try takes
+  about 5 minutes), checking the provider before and after each. Then stops.
+mode: single
+triggers:
+  - trigger: template
+    value_template: >-
+      {{ states('sensor.myip') not in ['unknown', 'unavailable', 'none', ''] and
+      not states('sensor.myip').startswith('203.0.113.') }}
+    for: '00:10:00'
+actions:
+  - repeat:
+      count: 4
+      sequence:
+        - action: script.check_on_main_line
+          response_variable: pre
+        - if:
+            - condition: template
+              value_template: "{{ pre.on_main }}"
+          then:
+            - action: notify.mobile_app_YOUR_PHONE
+              data:
+                title: Back on the main line
+                message: "Internet is back on the main line (check before try {{ repeat.index }}). No reconnect needed."
+            - stop: "Back on the main line"
+        - action: shell_command.er605_reconnect
+          response_variable: run
+          continue_on_error: true
+        - variables:
+            code: "{{ run.returncode | default(-1) }}"
+            res: "{{ run.stdout | default('') }}"
+        - if:
+            - condition: template
+              value_template: "{{ code in [3, 4] }}"
+          then:
+            - action: notify.mobile_app_YOUR_PHONE
+              data:
+                title: ER605 login problem - automatic fix stopped
+                message: >-
+                  The script could not log in to the ER605 (code {{ code }}). It will not try again
+                  until you check the password in secrets.yaml and delete
+                  /config/er605_login_failed.flag. Detail: {{ res }}
+                data:
+                  ttl: 0
+                  priority: high
+            - stop: "Login problem"
+        # After Connect the ER605 needs about 2 minutes to fail back to WAN1,
+        # so look at 3 minutes and again at 4 minutes before calling this try a failure.
+        - delay: "00:03:00"
+        - action: script.check_on_main_line
+          response_variable: post
+        - if:
+            - condition: template
+              value_template: "{{ not post.on_main }}"
+          then:
+            - delay: "00:01:00"
+            - action: script.check_on_main_line
+              response_variable: post
+        - if:
+            - condition: template
+              value_template: "{{ post.on_main }}"
+          then:
+            - action: notify.mobile_app_YOUR_PHONE
+              data:
+                title: WAN1 reconnected - back on the main line
+                message: "Fixed automatically on try {{ repeat.index }}."
+                data:
+                  ttl: 0
+                  priority: high
+            - stop: "Fixed"
+  - action: notify.mobile_app_YOUR_PHONE
+    data:
+      title: Automatic WAN1 fix gave up after 4 tries
+      message: >-
+        Still not on the main line after 4 reconnects. If the modem lights are orange it is probably
+        a genuine outage at your provider. If they are green, log in to the ER605 and press
+        Disconnect then Connect on WAN1. Last script result: {{ res | default('none') }}
+      data:
+        ttl: 0
+        priority: high
+
+# ---------- PART 4 (optional): heads-up automation, same 10-minute trigger ----------
+# alias: Not on the main line for 10 minutes
+# triggers:
+#   - trigger: template
+#     value_template: >-
+#       {{ states('sensor.myip') not in ['unknown', 'unavailable', 'none', ''] and
+#       not states('sensor.myip').startswith('203.0.113.') }}
+#     for: '00:10:00'
+# actions:
+#   - action: persistent_notification.create
+#     data:
+#       title: Not on the main line for 10 minutes
+#       message: >-
+#         The public address is {{ states('sensor.myip') }}. Automatic WAN1 reconnect is running.
